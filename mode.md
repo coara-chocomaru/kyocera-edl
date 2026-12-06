@@ -26,6 +26,10 @@
 | [NOTPUSH](./NOTPUSH) | 外部SDカードに配置して起動すると、Kyocera EDLモードになる |
 | [FASTBOOT](./FASTBOOT) | 端末が対応していれば、外部SDカードに配置して起動すると、Fastbootモードで起動する |
 | [CHKCODE](./CHKCODE) | どちらのモードも上手くいかない場合に、一緒に外部SDカードへ配置する |
+| [CHKCDDEL](./CHKCDDEL) | Kyocera EDL実行時にEFIが見つからない時に読む |
+| [NOTPSEDL](./NOTPSEDL) | 対応してれば9008のedl modeになる。 |
+
+
 
 ## 注意
 
