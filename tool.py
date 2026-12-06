@@ -8,6 +8,7 @@ import ctypes
 import datetime
 import json
 import logging
+import math
 import mmap
 import os
 import struct
@@ -47,6 +48,7 @@ else:
 
 _DEFAULT_DUMP_CHUNK = 128 if _IS_WINDOWS else 256
 _DEFAULT_READ_DELAY = 0.02 if _IS_WINDOWS else 0.0
+_MAX_DUMP_CHUNK_SECTORS = 512
 
 _CREATE_NO_WINDOW = 0x08000000
 
@@ -1467,57 +1469,66 @@ class usb_class(DeviceClass):
             timeout = 1
         if resplen is None:
             resplen = self.maxsize
-        if resplen <= 0:
-            logger.info("Warning !")
-        res = bytearray()
-        buffer = self.buffer[:resplen]
-        epr = self.EP_IN.read
-        extend = res.extend
-        while len(res) < resplen:
-            try:
-                resplen = epr(buffer, timeout)
-                extend(buffer[:resplen])
-                if resplen == self.EP_IN.wMaxPacketSize:
-                    break
-            except usb.core.USBError as e:
-                if _IS_WINDOWS:
-                    errno_val = getattr(e, 'errno', None)
-                    try:
-                        errstr = str(e.strerror) if e.strerror else ""
-                    except Exception:
-                        errstr = ""
-                    if errno_val == 19 or "No such device" in errstr or "disconnected" in errstr.lower():
-                        logger.error(f"USBデバイスが切断されたよ: {e}")
-                        self.connected = False
-                        return b""
-                    if "timed out" in errstr or errno_val == 110:
-                        if timeout is None:
-                            return b""
-                        if timeout == 10:
-                            return b""
-                        timeout += 1
-                    elif "Overflow" in errstr or errno_val == 75:
-                        logger.error("USB Overflow")
-                        return b""
-                    else:
-                        logger.info(repr(e))
-                        return b""
-                else:
-                    error = str(e.strerror)
-                    if "timed out" in error:
-                        if timeout is None:
-                            return b""
-                        if timeout == 10:
-                            return b""
-                        timeout += 1
-                    elif "Overflow" in error:
-                        logger.error("USB Overflow")
-                        return b""
-                    else:
-                        logger.info(repr(e))
-                        return b""
+        try:
+            requested = int(resplen)
+        except (TypeError, ValueError, OverflowError):
+            logger.error("USB読み取りサイズが不正だよ")
+            return b""
+        if requested <= 0:
+            return b""
+        if requested > len(self.buffer):
+            logger.error(f"USB読み取りサイズがバッファ上限を超えているよ: {requested}")
+            return b""
 
-        return res[:resplen]
+        buffer = self.buffer[:requested]
+        try:
+            actual = self.EP_IN.read(buffer, timeout)
+        except usb.core.USBError as e:
+            errno_val = getattr(e, 'errno', None)
+            errstr = str(getattr(e, 'strerror', None) or e)
+            lowered = errstr.lower()
+            if (
+                errno_val in (6, 19, 1167)
+                or "no such device" in lowered
+                or "disconnected" in lowered
+                or "device has been removed" in lowered
+                or "device is not connected" in lowered
+            ):
+                logger.error(f"USBデバイスが切断されたよ: {e}")
+                self.connected = False
+                return b""
+            if (
+                "timed out" in lowered
+                or "timeout" in lowered
+                or errno_val in (110, 60)
+            ):
+                return b""
+            if "overflow" in lowered or errno_val == 75:
+                logger.error("USB Overflow")
+                return b""
+            logger.info(repr(e))
+            return b""
+        except Exception as e:
+            logger.error(f"USB読み取りに失敗したよ: {e}")
+            return b""
+
+        if isinstance(actual, int):
+            if actual <= 0:
+                return b""
+            if actual > len(buffer):
+                logger.error(f"USB読み取り長がバッファ上限を超えているよ: {actual}")
+                return b""
+            return bytes(buffer[:actual])
+
+        try:
+            result = bytes(actual)
+        except Exception:
+            logger.error("USB読み取り結果の形式が不正だよ")
+            return b""
+        if len(result) > requested:
+            logger.error(f"USB読み取り結果が要求サイズを超えているよ: {len(result)} > {requested}")
+            return b""
+        return result
 
     def ctrl_transfer(self, bmRequestType, bRequest, wValue, wIndex, data_or_wLength):
         ret = self.device.ctrl_transfer(bmRequestType=bmRequestType, bRequest=bRequest, wValue=wValue, wIndex=wIndex,
@@ -1829,24 +1840,63 @@ class KyoceraSahara(Sahara):
         logger.error(f'エラー: {resp}')
         return None
 
+    B9_MAX_EMPTY_READS = 10
+
     def vendor_cmd_b9_read_raw(self, lba: int, sectors: int) -> Optional[bytes]:
+        try:
+            lba = int(lba)
+            sectors = int(sectors)
+        except (TypeError, ValueError, OverflowError):
+            logger.error("vendor_cmd_b9_read_raw: LBAまたはセクタ数が不正だよ")
+            return None
+        if lba < 0 or lba > 0xFFFFFFFF:
+            logger.error(f"vendor_cmd_b9_read_raw: LBAが範囲外だよ: {lba}")
+            return None
+        if sectors <= 0 or sectors > 0xFFFFFFFF:
+            logger.error(f"vendor_cmd_b9_read_raw: セクタ数が範囲外だよ: {sectors}")
+            return None
+        if lba + sectors > 0x100000000:
+            logger.error("vendor_cmd_b9_read_raw: 読み取り範囲が32bit LBAを超えているよ")
+            return None
+
         logger.debug(f'vendor_cmd_b9_read_raw: lba:{lba} から {sectors} セクタ読み取り中')
         self.drain_in('pre')
         data = struct.pack("<IIII", 0xB9, 16, lba, sectors)
         if not self._cdc.write(data):
-            logger.error(f'データ送信に失敗したよ')
+            logger.error('データ送信に失敗したよ')
             return None
+
         total = sectors * 512
+        max_read = int(getattr(self._cdc, "maxsize", 0) or 0)
+        if max_read <= 0:
+            logger.error("USB読み取りパケットサイズが不正だよ")
+            return None
+
         first = True
+        empty_reads = 0
         buf = bytearray()
         while len(buf) < total:
-            tmp = self._cdc.read(min(self._cdc.maxsize, total))
-            if _IS_WINDOWS:
-                if not tmp:
-                    if not self._cdc.connected:
-                        logger.error('USBデバイスが切断されたよ。読み取りを中断するね。')
-                        return None
-                    continue
+            remaining = total - len(buf)
+            tmp = self._cdc.read(min(max_read, remaining), timeout=getattr(self._cdc, "timeout", 1000))
+            if not tmp:
+                if not getattr(self._cdc, "connected", True):
+                    logger.error('USBデバイスが切断されたよ。読み取りを中断するね。')
+                    return None
+                empty_reads += 1
+                if empty_reads >= self.B9_MAX_EMPTY_READS:
+                    logger.error(
+                        f'USB読み取りが {empty_reads} 回連続でタイムアウトしたよ。'
+                        'データ受信が止まったため中断するね。'
+                    )
+                    return None
+                continue
+
+            empty_reads = 0
+            if len(tmp) > remaining:
+                logger.error(
+                    f'USB受信データが要求残量を超えているよ: {len(tmp)} > {remaining}'
+                )
+                return None
             if first and len(tmp) == 16:
                 pkt = self._ch.parse_pkt(tmp)
                 if pkt.cmd == SaharaCmd.END_TRANSFER:
@@ -1854,16 +1904,19 @@ class KyoceraSahara(Sahara):
                     return None
             first = False
             buf.extend(tmp)
+
+        if len(buf) != total:
+            logger.error(f'読み取りデータ長が一致しないよ: {len(buf)} != {total}')
+            return None
+
         post = self.drain_in('post', 0)
-        if post:
-            if len(post) == 16:
-                pkt = self._ch.parse_pkt(post)
-                if pkt.cmd == SaharaCmd.END_TRANSFER:
-                    logger.error(f'read_raw エラー: {pkt}')
-                    return None
-                else:
-                    logger.warning(f'想定外の応答: {pkt}')
-                    return None
+        if post and len(post) == 16:
+            pkt = self._ch.parse_pkt(post)
+            if pkt.cmd == SaharaCmd.END_TRANSFER:
+                logger.error(f'read_raw エラー: {pkt}')
+                return None
+            logger.warning(f'想定外の応答: {pkt}')
+            return None
         return bytes(buf)
 
     def vendor_cmd_a5_erase_region(self, lba: int, sectors: int) -> bool:
@@ -2089,9 +2142,19 @@ class Qdl:
 
     def raw_dump_emmc(self, output_path: Path, total_sectors: int = 15269888,
                       chunk_size: int = 256, read_delay: float = 0.0):
+        if not isinstance(chunk_size, int) or not 1 <= chunk_size <= _MAX_DUMP_CHUNK_SECTORS:
+            logger.error(
+                f"chunk_sizeは1〜{_MAX_DUMP_CHUNK_SECTORS}セクタで指定してね"
+            )
+            return False
+        if not isinstance(total_sectors, int) or total_sectors < 0:
+            logger.error("総セクタ数が不正だよ")
+            return False
+
         logger.info("eMMCの生ダンプ開始するよ〜")
         sectors_read = 0
         start_lba = 0
+        completed = True
 
         with open(output_path, "wb") as f:
             while sectors_read < total_sectors:
@@ -2101,27 +2164,41 @@ class Qdl:
                 print_progress(sectors_read, total_sectors, prefix="dump ", suffix=f"LBA:{current_lba}")
 
                 chunk = self._sahara.vendor_cmd_b9_read_raw(current_lba, to_read)
-                if chunk is None:
+                expected_bytes = to_read * 512
+                if chunk is None or len(chunk) != expected_bytes:
                     print()
-                    logger.error(f"LBA {current_lba} で読み取り失敗。ダンプ中断するね。")
+                    actual_bytes = 0 if chunk is None else len(chunk)
+                    logger.error(
+                        f"LBA {current_lba} で読み取り失敗。"
+                        f"期待={expected_bytes} バイト / 実際={actual_bytes} バイト"
+                    )
+                    completed = False
                     break
 
-                f.write(chunk)
+                written = f.write(chunk)
+                if written != expected_bytes:
+                    print()
+                    logger.error(
+                        f"ファイル書き込みが不完全だよ: {written} / {expected_bytes} バイト"
+                    )
+                    completed = False
+                    break
                 sectors_read += to_read
 
-                if _IS_WINDOWS:
-                    if not self._cdc.connected:
-                        print()
-                        logger.error("USB接続が切れちゃった。ダンプ中断するね。")
-                        break
-                    if read_delay > 0:
-                        time.sleep(read_delay)
+                if sectors_read < total_sectors and not getattr(self._cdc, "connected", True):
+                    print()
+                    logger.error("USB接続が切れちゃった。ダンプ中断するね。")
+                    completed = False
+                    break
+                if _IS_WINDOWS and read_delay > 0:
+                    time.sleep(read_delay)
 
         print()
-        if sectors_read == total_sectors:
+        if completed and sectors_read == total_sectors:
             logger.info(f"eMMC全体を {output_path} にダンプ完了！")
-        else:
-            logger.error(f"ダンプが不完全。セクタ {sectors_read} まで保存したよ。")
+            return True
+        logger.error(f"ダンプが不完全。セクタ {sectors_read} まで保存したよ。")
+        return False
 
     def raw_write_emmc(self, input_path: Path, chunk_sectors: int = 2048, write_delay: float = 0.0):
         if not input_path.exists():
@@ -2130,7 +2207,7 @@ class Qdl:
 
         file_size = input_path.stat().st_size
         if file_size % 512 != 0:
-            logger.error("入力RAWイメージは512バイトの倍数じゃないとダメだよ")
+            logger.error("入力RAWイメージは512バイトの倍数じゃないとダメなの…")
             return False
 
         total_sectors = file_size // 512
@@ -2171,7 +2248,7 @@ class Qdl:
             logger.info("eMMC全体のリストア完了！")
             return True
         else:
-            logger.error("リストアが不完全で終わっちゃった")
+            logger.error("リストアが不完全で終わっちゃった…(T_T)")
             return False
 
 
@@ -2225,6 +2302,28 @@ WIDTH = 66
 
 def _w(text):
     return sum(2 if ord(c) > 0x1100 else 1 for c in text)
+
+
+def parse_dump_chunk(value):
+    try:
+        chunk = int(value, 10)
+    except (TypeError, ValueError, OverflowError):
+        raise argparse.ArgumentTypeError("セクタ数は整数で指定してね")
+    if not 1 <= chunk <= _MAX_DUMP_CHUNK_SECTORS:
+        raise argparse.ArgumentTypeError(
+            f"セクタ数は1〜{_MAX_DUMP_CHUNK_SECTORS}の範囲で指定してね"
+        )
+    return chunk
+
+
+def parse_nonnegative_delay(value):
+    try:
+        delay = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise argparse.ArgumentTypeError("待機秒数は数値で指定してね")
+    if not math.isfinite(delay) or delay < 0:
+        raise argparse.ArgumentTypeError("待機秒数は0以上の有限値で指定してね")
+    return delay
 
 
 def print_banner():
@@ -2314,12 +2413,23 @@ def handle_info(qdl: Qdl, args):
 
 
 def handle_dump(qdl: Qdl, args):
+    if not isinstance(args.chunk, int) or not 1 <= args.chunk <= _MAX_DUMP_CHUNK_SECTORS:
+        logger.error(f"--chunk は1〜{_MAX_DUMP_CHUNK_SECTORS}セクタで指定してね")
+        return
+    if not args.full and not args.partition:
+        logger.error("--partition を指定するか、--full にしてね")
+        return
+
     output_img = resolve_output_path(args, "dump", args.partition)
     print_section("Dump")
     print_kv("Output", str(output_img))
+    print_kv("Chunk", f"{args.chunk} sectors")
     if _IS_WINDOWS:
-        print_kv("Chunk", f"{args.chunk} sectors")
         print_kv("Delay", f"{args.delay:.3f} s")
+
+    if not output_img.parent.exists() or not output_img.parent.is_dir():
+        logger.error(f"出力先ディレクトリが存在しないよ: {output_img.parent}")
+        return
 
     try:
         total_sectors = qdl.read_gpt()
@@ -2330,40 +2440,71 @@ def handle_dump(qdl: Qdl, args):
     if args.full:
         qdl.raw_dump_emmc(output_img, total_sectors=total_sectors,
                           chunk_size=args.chunk, read_delay=args.delay)
-    else:
-        if not args.partition:
-            logger.error("--partition を指定するか、--full にしてね")
-            return
-        if args.partition not in qdl.partitions:
-            logger.error(f"パーティション '{args.partition}' はGPTに無いよ")
-            return
-        part = qdl.partitions[args.partition]
-        logger.info(f"パーティション '{args.partition}' ({part['sectors']} セクタ) をダンプ中…")
+        return
 
-        chunk_size = args.chunk
-        total = part["sectors"]
-        done = 0
-        buf = bytearray()
-        while done < total:
-            to_read = min(chunk_size, total - done)
-            print_progress(done, total, prefix="dump ", suffix=f"LBA:{part['first_lba'] + done}")
-            c = qdl._sahara.vendor_cmd_b9_read_raw(part["first_lba"] + done, to_read)
-            if c is None:
-                print()
-                logger.error(f"LBA {part['first_lba'] + done} で読み取り失敗。中断するね。")
-                return
-            buf.extend(c)
-            done += to_read
-            if _IS_WINDOWS:
-                if not qdl._cdc.connected:
+    if args.partition not in qdl.partitions:
+        logger.error(f"パーティション '{args.partition}' はGPTに無いよ")
+        return
+
+    part = qdl.partitions[args.partition]
+    first_lba = part["first_lba"]
+    total = part["sectors"]
+    if total <= 0:
+        logger.error(f"パーティション '{args.partition}' のセクタ数が不正だよ: {total}")
+        return
+
+    logger.info(f"パーティション '{args.partition}' ({total} セクタ) をダンプ中…")
+    temp_output = output_img.with_name(output_img.name + ".part")
+    done = 0
+    completed = False
+
+    try:
+        with temp_output.open("wb") as output_file:
+            while done < total:
+                to_read = min(args.chunk, total - done)
+                current_lba = first_lba + done
+                print_progress(done, total, prefix="dump ", suffix=f"LBA:{current_lba}")
+
+                chunk = qdl._sahara.vendor_cmd_b9_read_raw(current_lba, to_read)
+                expected_bytes = to_read * 512
+                if chunk is None or len(chunk) != expected_bytes:
+                    print()
+                    actual_bytes = 0 if chunk is None else len(chunk)
+                    logger.error(
+                        f"LBA {current_lba} で読み取り失敗。"
+                        f"期待={expected_bytes} バイト / 実際={actual_bytes} バイト"
+                    )
+                    break
+
+                written = output_file.write(chunk)
+                if written != expected_bytes:
+                    print()
+                    logger.error(
+                        f"ファイル書き込みが不完全だよ: {written} / {expected_bytes} バイト"
+                    )
+                    break
+
+                done += to_read
+                if done < total and not getattr(qdl._cdc, "connected", True):
                     print()
                     logger.error("USB接続が切れちゃった。ダンプ中断するね。")
-                    return
-                if args.delay > 0:
+                    break
+                if _IS_WINDOWS and args.delay > 0:
                     time.sleep(args.delay)
+            else:
+                completed = True
+
         print()
-        output_img.write_bytes(bytes(buf))
-        logger.info(f"パーティションを {output_img} にダンプしたよ〜")
+        if completed and done == total:
+            os.replace(temp_output, output_img)
+            logger.info(f"パーティションを {output_img} にダンプしたよ〜")
+        else:
+            logger.error(
+                f"ダンプが不完全。セクタ {done} / {total}。"
+                f"途中データは {temp_output} に残してあるよ。"
+            )
+    except OSError as e:
+        logger.error(f"ダンプファイルの保存に失敗したよ: {e}")
 
 
 def handle_flash(qdl: Qdl, args):
@@ -2371,7 +2512,7 @@ def handle_flash(qdl: Qdl, args):
     print_section("Flash")
 
     if not input_file.exists():
-        logger.error(f"入力ファイルが無いよ: {input_file}")
+        logger.error(f"入力ファイルが無いよぉ…: {input_file}")
         return
 
     print_kv("Input", str(input_file))
@@ -2484,15 +2625,15 @@ def main():
 MountGuardについて:
   Windowsでは tool.py 起動時に自動で MountGuard が昇格起動します。
   UAC を承認すると、PC 再起動まで常駐し、USBSTOR を無効化＋USB ディスクを
-  強制offline にして 0482:0a7f の自動マウントを防止します。
-  停止したいときは guard-stop を実行してね。
+  強制offline にして自動マウントを防止します。
+  停止したいときは guard-stop を実行してね〜
   --no-guard を付けると MountGuard を起動せずに実行できます。
 
 Linuxについて:
   Linuxでは MountGuard は一切起動せず
   軽量動作になります。
   インターフェース0のみ claim、余計な connected チェック無し、
-  チャンク256セクタ、delay無し。
+  チャンク256セクタ、delay無しです。
         """
     )
     parser.add_argument("--vid", type=lambda x: int(x, 16), default="0x0482",
@@ -2547,9 +2688,9 @@ Linuxについて:
                              help="ダンプするパーティション名")
     dump_parser.add_argument("--full", action="store_true",
                              help="eMMC全体をダンプするよ")
-    dump_parser.add_argument("--chunk", type=int, default=_DEFAULT_DUMP_CHUNK,
-                             help=f"1回の読み出しセクタ数 (既定: {_DEFAULT_DUMP_CHUNK})")
-    dump_parser.add_argument("--delay", type=float, default=_DEFAULT_READ_DELAY,
+    dump_parser.add_argument("--chunk", type=parse_dump_chunk, default=_DEFAULT_DUMP_CHUNK,
+                             help=f"1回の読み出しセクタ数 (1〜{_MAX_DUMP_CHUNK_SECTORS}, 既定: {_DEFAULT_DUMP_CHUNK})")
+    dump_parser.add_argument("--delay", type=parse_nonnegative_delay, default=_DEFAULT_READ_DELAY,
                              help=f"各読み出し後の待機秒 (Windowsのみ有効, 既定: {_DEFAULT_READ_DELAY})")
 
     flash_parser = subparsers.add_parser(
@@ -2602,15 +2743,15 @@ Linuxについて:
 
     if args.action == "guard-start":
         if not _IS_WINDOWS:
-            print("MountGuard: Windows 専用だよ")
+            print("MountGuard: Windows 専用だよ(・∀・)")
             sys.exit(1)
         if _guard_is_running():
             print(f"MountGuard: 既に動作中 (PID {_guard_read_pid()})")
             sys.exit(0)
         if spawn_guard():
-            print("MountGuard: 起動完了")
+            print("MountGuard: 起動完了！")
             sys.exit(0)
-        print("MountGuard: 起動失敗")
+        print("MountGuard: 起動失敗…")
         sys.exit(1)
 
     if args.action == "guard-stop":
@@ -2636,11 +2777,11 @@ Linuxについて:
             else:
                 print("  MountGuard: 起動失敗。--no-guard で続行するか手動で起動してね")
     elif args.no_guard:
-        print("  MountGuard: --no-guard 指定のため起動しないよ")
+        print("  MountGuard: --no-guard 指定されてると起動しないよ〜")
 
     print()
     print(f"  デバイス待ちだよ〜 (VID: 0x{args.vid:04x}, PID: 0x{args.pid:04x})")
-    print(f"  デバイスを接続してね…")
+    print(f"  デバイスを接続してね〜")
 
     qdl = Qdl(args.vid, args.pid)
     dots = 0
