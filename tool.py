@@ -1755,7 +1755,7 @@ class KyoceraSahara(Sahara):
                 buffer.extend(buf)
         response = bytes(buffer)
         if response:
-            logger.warning(f'{location} 排水 [{len(response)}]: {response}')
+            logger.warning(f'{location} 掃除(ヽ´ω`) [{len(response)}]: {response}')
             return response
         return None
 
